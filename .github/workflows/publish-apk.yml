@@ -3,8 +3,26 @@ name: Publish APK
 # Downloads the Google Play–signed universal APK for a versionCode via the
 # Google Play Developer API, verifies it, and publishes it as a GitHub release.
 # Authentication uses Workload Identity Federation (no stored keys).
+# Also callable as a reusable workflow (workflow_call), e.g. from
+# watch-play-production.yml; both paths run the same verification below.
 
 on:
+  workflow_call:
+    inputs:
+      version_code:
+        description: "Play versionCode to publish (e.g. 302)"
+        required: true
+        type: string
+      dry_run:
+        description: "Dry run: verify and upload as a workflow artifact only, no release"
+        required: false
+        type: boolean
+        default: true
+      make_latest:
+        description: "Mark as latest release (only if versionCode is newer than the current latest)"
+        required: false
+        type: boolean
+        default: true
   workflow_dispatch:
     inputs:
       version_code:
@@ -26,13 +44,15 @@ permissions:
   id-token: write
   contents: write
 
-concurrency:
-  group: publish-apk
-  cancel-in-progress: false
-
 jobs:
   publish:
     runs-on: ubuntu-24.04
+    # Job-level (not workflow-level) so the same group also applies when this
+    # workflow is called from watch-play-production.yml: manual and automatic
+    # publishes never run at the same time.
+    concurrency:
+      group: publish-apk
+      cancel-in-progress: false
     timeout-minutes: 30
     env:
       PACKAGE_NAME: ${{ vars.ANDROID_PACKAGE_NAME }}
