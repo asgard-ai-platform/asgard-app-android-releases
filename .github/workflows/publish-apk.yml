@@ -1,0 +1,345 @@
+name: Publish APK
+
+# Downloads the Google Play–signed universal APK for a versionCode via the
+# Google Play Developer API, verifies it, and publishes it as a GitHub release.
+# Authentication uses Workload Identity Federation (no stored keys).
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_code:
+        description: "Play versionCode to publish (e.g. 302)"
+        required: true
+        type: string
+      dry_run:
+        description: "Dry run: verify and upload as a workflow artifact only, no release"
+        required: false
+        type: boolean
+        default: true
+      make_latest:
+        description: "Mark as latest release (only if versionCode is newer than the current latest)"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  id-token: write
+  contents: write
+
+concurrency:
+  group: publish-apk
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PACKAGE_NAME: ${{ vars.ANDROID_PACKAGE_NAME }}
+      EXPECTED_CERT_RAW: ${{ vars.EXPECTED_SIGNING_CERT_SHA256 }}
+      VERSION_CODE: ${{ inputs.version_code }}
+      APK: asgard-android.apk
+      SHA_FILE: asgard-android.apk.sha256
+      REQUIRED_ABIS: "arm64-v8a armeabi-v7a x86 x86_64"
+    steps:
+      - name: Validate inputs and configuration
+        run: |
+          set -euo pipefail
+          if [[ ! "$VERSION_CODE" =~ ^[1-9][0-9]{0,9}$ ]]; then
+            echo "::error::version_code must be a positive integer, got '${VERSION_CODE}'"
+            exit 1
+          fi
+          if [[ -z "$PACKAGE_NAME" ]]; then
+            echo "::error::Repository variable ANDROID_PACKAGE_NAME is not set"
+            exit 1
+          fi
+          expected=$(printf '%s' "$EXPECTED_CERT_RAW" | tr -d ':[:space:]' | tr 'A-F' 'a-f')
+          if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Repository variable EXPECTED_SIGNING_CERT_SHA256 must be a 64-character hex SHA-256"
+            exit 1
+          fi
+          echo "EXPECTED_CERT=$expected" >> "$GITHUB_ENV"
+
+      - name: Authenticate to Google Cloud (Workload Identity Federation)
+        id: auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/androidpublisher
+          create_credentials_file: false
+
+      - name: Download Play-signed universal APK
+        env:
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          set -euo pipefail
+          base="https://androidpublisher.googleapis.com/androidpublisher/v3/applications/${PACKAGE_NAME}/generatedApks/${VERSION_CODE}"
+          auth_header=$(mktemp)
+          trap 'rm -f "$auth_header"' EXIT
+          printf 'Authorization: Bearer %s\n' "$ACCESS_TOKEN" > "$auth_header"
+
+          # api_get URL OUTFILE: GET with the access token; fail with a readable message on non-200.
+          api_get() {
+            local status
+            status=$(curl -sS -L --retry 3 --retry-all-errors -H @"$auth_header" -o "$2" -w '%{http_code}' "$1") || {
+              echo "::error::Request failed: $1"
+              return 1
+            }
+            if [[ "$status" != "200" ]]; then
+              echo "::error::HTTP ${status} from $1"
+              head -c 2000 "$2" || true
+              echo
+              if [[ "$status" == "403" ]]; then
+                echo "::error::403 Forbidden: the service account may not have Play Console access to ${PACKAGE_NAME} yet (permission changes can take hours to apply), or its permission is insufficient for generatedApks."
+              fi
+              return 1
+            fi
+          }
+
+          # Normalize a certificate hash (hex with/without colons, or base64/base64url) to lowercase hex.
+          to_hex() {
+            local v="$1" b
+            local stripped
+            stripped=$(printf '%s' "$v" | tr -d ':' | tr 'A-F' 'a-f')
+            if [[ "$stripped" =~ ^[0-9a-f]{64}$ ]]; then
+              printf '%s' "$stripped"
+              return
+            fi
+            b=$(printf '%s' "$v" | tr '_-' '/+')
+            while (( ${#b} % 4 )); do b="${b}="; done
+            printf '%s' "$b" | base64 -d 2>/dev/null | od -An -v -tx1 | tr -d ' \n' || true
+          }
+
+          api_get "$base" generated.json
+
+          count=$(jq '.generatedApks // [] | length' generated.json)
+          echo "generatedApks entries: ${count}"
+          match=-1
+          seen=()
+          for ((i = 0; i < count; i++)); do
+            raw=$(jq -r --argjson i "$i" '.generatedApks[$i].certificateSha256Hash // ""' generated.json)
+            hex=$(to_hex "$raw")
+            seen+=("${raw} (hex: ${hex:-?})")
+            if [[ "$hex" == "$EXPECTED_CERT" ]]; then
+              match=$i
+              break
+            fi
+          done
+          if (( match < 0 )); then
+            echo "::error::No generatedApks entry for ${PACKAGE_NAME} versionCode ${VERSION_CODE} is signed with the expected certificate ${EXPECTED_CERT}."
+            if (( ${#seen[@]} )); then
+              printf 'Certificates returned by the API:\n'
+              printf '  %s\n' "${seen[@]}"
+            else
+              echo "The API returned no generated APKs (is versionCode ${VERSION_CODE} uploaded to Play?)."
+            fi
+            exit 1
+          fi
+
+          download_id=$(jq -r --argjson i "$match" '.generatedApks[$i].generatedUniversalApk.downloadId // ""' generated.json)
+          if [[ -z "$download_id" ]]; then
+            echo "::error::The matching generatedApks entry has no generatedUniversalApk.downloadId."
+            exit 1
+          fi
+          download_id_enc=$(jq -rn --arg v "$download_id" '$v | @uri')
+
+          api_get "${base}/downloads/${download_id_enc}:download?alt=media" "$APK"
+          echo "Downloaded ${APK} ($(stat -c %s "$APK") bytes)"
+
+      - name: Verify APK
+        id: verify
+        run: |
+          set -euo pipefail
+          bt=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+          aapt2="$bt/aapt2"
+          apksigner="$bt/apksigner"
+          if [[ ! -x "$aapt2" || ! -x "$apksigner" ]]; then
+            echo "::error::aapt2/apksigner not found in Android build-tools ($bt)"
+            exit 1
+          fi
+          echo "Using build-tools: $bt"
+          fail=0
+          err() { echo "::error::$1"; fail=1; }
+
+          badging=$("$aapt2" dump badging "$APK")
+          pkg_line=$(grep -m1 '^package:' <<<"$badging" || true)
+          pkg=$(sed -n "s/.* name='\([^']*\)'.*/\1/p" <<<"$pkg_line")
+          vcode=$(sed -n "s/.* versionCode='\([^']*\)'.*/\1/p" <<<"$pkg_line")
+          vname=$(sed -n "s/.* versionName='\([^']*\)'.*/\1/p" <<<"$pkg_line")
+          min_sdk=$(sed -n "s/^\(minSdkVersion\|sdkVersion\):'\([0-9]*\)'.*/\2/p" <<<"$badging" | head -n 1)
+          abis=$(sed -n "s/^native-code: //p" <<<"$badging" | tr -d "'" | head -n 1)
+          echo "package=${pkg} versionCode=${vcode} versionName=${vname} minSdk=${min_sdk} native-code=${abis}"
+
+          [[ "$pkg" == "$PACKAGE_NAME" ]] || err "Package is '${pkg}', expected '${PACKAGE_NAME}'"
+          [[ "$vcode" == "$VERSION_CODE" ]] || err "versionCode is '${vcode}', expected '${VERSION_CODE}'"
+          if [[ ! "$vname" =~ ^[0-9A-Za-z][0-9A-Za-z._+-]*$ ]]; then
+            err "versionName '${vname}' is empty or not usable in a tag name"
+          fi
+
+          for abi in $REQUIRED_ABIS; do
+            [[ " $abis " == *" $abi "* ]] || err "native-code is missing ${abi} (has: ${abis:-none}); this is not a universal APK"
+          done
+
+          manifest=$("$aapt2" dump xmltree --file AndroidManifest.xml "$APK")
+          if grep -q 'isSplitRequired' <<<"$manifest"; then
+            err "AndroidManifest.xml declares isSplitRequired; the APK cannot be installed on its own"
+          fi
+          if grep -q 'requiredSplitTypes' <<<"$manifest"; then
+            err "AndroidManifest.xml declares requiredSplitTypes; the APK cannot be installed on its own"
+          fi
+          if grep -q 'com\.pairip' <<<"$manifest"; then
+            grep -o 'com\.pairip[A-Za-z0-9_.$]*' <<<"$manifest" | sort -u | sed 's/^/  found: /'
+            err "AndroidManifest.xml references com.pairip (Google Play automatic protection / license check). This APK will refuse to run when installed outside Google Play, so it must not be published here. Turn off automatic protection for this app in Play Console (App integrity), release a new versionCode, then publish that one."
+          fi
+
+          if ! signer_out=$("$apksigner" verify --print-certs --verbose "$APK" 2>&1); then
+            echo "$signer_out"
+            err "apksigner verify failed"
+            signer_out=""
+          fi
+          certs=$(sed -n 's/^Signer #[0-9]* certificate SHA-256 digest: //p' <<<"$signer_out" | tr 'A-F' 'a-f' | sort -u)
+          schemes=$(grep -E '^Verified using v[0-9.]+ scheme.*: true' <<<"$signer_out" | sed 's/^Verified using //; s/ scheme.*//' | paste -sd, - || true)
+          echo "Signer certificate SHA-256: ${certs:-none}; verified schemes: ${schemes:-none}"
+          if [[ -z "$certs" ]]; then
+            err "No signer certificate found"
+          elif [[ "$certs" != "$EXPECTED_CERT" ]]; then
+            err "Signing certificate SHA-256 is '$(paste -sd, - <<<"$certs")', expected '${EXPECTED_CERT}'"
+          fi
+
+          if (( fail )); then
+            echo "::error::APK verification failed; nothing will be published."
+            exit 1
+          fi
+
+          case "$min_sdk" in
+            21) min_android="5.0" ;; 22) min_android="5.1" ;; 23) min_android="6.0" ;;
+            24) min_android="7.0" ;; 25) min_android="7.1" ;; 26) min_android="8.0" ;;
+            27) min_android="8.1" ;; 28) min_android="9" ;; 29) min_android="10" ;;
+            30) min_android="11" ;; 31) min_android="12" ;; 32) min_android="12L" ;;
+            33) min_android="13" ;; 34) min_android="14" ;; 35) min_android="15" ;;
+            36) min_android="16" ;;
+            *) min_android="API level ${min_sdk:-unknown}" ;;
+          esac
+
+          sha256sum "$APK" > "$SHA_FILE"
+          apk_sha=$(cut -d' ' -f1 "$SHA_FILE")
+          abi_list=$(tr ' ' '\n' <<<"$abis" | paste -sd, - | sed 's/,/, /g')
+
+          {
+            echo "version_name=${vname}"
+            echo "apk_sha256=${apk_sha}"
+            echo "abis=${abi_list}"
+            echo "min_android=${min_android}"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Verified APK"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Package | \`${pkg}\` |"
+            echo "| Version | ${vname} (versionCode ${vcode}) |"
+            echo "| Minimum Android | ${min_android} (minSdk ${min_sdk}) |"
+            echo "| ABIs | ${abi_list} |"
+            echo "| Signing certificate SHA-256 | \`${EXPECTED_CERT}\` |"
+            echo "| Signature schemes | ${schemes} |"
+            echo "| APK SHA-256 | \`${apk_sha}\` |"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload dry-run artifact
+        if: inputs.dry_run
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: asgard-android-${{ steps.verify.outputs.version_name }}-${{ inputs.version_code }}
+          path: |
+            asgard-android.apk
+            asgard-android.apk.sha256
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Dry-run summary
+        if: inputs.dry_run
+        env:
+          VERSION_NAME: ${{ steps.verify.outputs.version_name }}
+        run: |
+          echo "Dry run: no release created. A real run would publish tag \`v${VERSION_NAME}-${VERSION_CODE}\`. The APK and checksum are attached to this run as an artifact (kept 7 days)." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish GitHub release
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION_NAME: ${{ steps.verify.outputs.version_name }}
+          APK_SHA256: ${{ steps.verify.outputs.apk_sha256 }}
+          ABIS: ${{ steps.verify.outputs.abis }}
+          MIN_ANDROID: ${{ steps.verify.outputs.min_android }}
+          MAKE_LATEST: ${{ inputs.make_latest }}
+        run: |
+          set -euo pipefail
+          tag="v${VERSION_NAME}-${VERSION_CODE}"
+          summary() { echo "$1" >> "$GITHUB_STEP_SUMMARY"; }
+
+          # 1. A release with this tag already exists (including drafts): never overwrite it.
+          if gh release view "$tag" --json tagName > /dev/null 2>&1; then
+            existing_dir=$(mktemp -d)
+            if ! gh release download "$tag" --pattern "$APK" --dir "$existing_dir"; then
+              echo "::error::Release ${tag} already exists but has no ${APK} asset. Not modifying it; fix it manually."
+              exit 1
+            fi
+            existing_sha=$(sha256sum "${existing_dir}/${APK}" | cut -d' ' -f1)
+            if [[ "$existing_sha" == "$APK_SHA256" ]]; then
+              echo "Release ${tag} already has ${APK} with SHA-256 ${APK_SHA256}; nothing to do."
+              summary "Release \`${tag}\` already exists with the same APK (SHA-256 \`${APK_SHA256}\`). Nothing changed."
+              exit 0
+            fi
+            echo "::error::Release ${tag} already exists with a different ${APK} (SHA-256 ${existing_sha}, downloaded ${APK_SHA256}). Refusing to overwrite."
+            exit 1
+          fi
+
+          # 2. Refuse to reuse a bare tag that has no release.
+          if gh api "repos/${GH_REPO}/git/ref/tags/${tag}" > /dev/null 2>&1; then
+            echo "::error::Tag ${tag} already exists without a release. Not reusing it; resolve manually."
+            exit 1
+          fi
+
+          # 3. Only take "latest" when this versionCode is newer than the current latest release.
+          latest=false
+          if [[ "$MAKE_LATEST" == "true" ]]; then
+            current_tag=$(gh release view --json tagName --jq .tagName 2>/dev/null || true)
+            if [[ -z "$current_tag" ]]; then
+              latest=true
+              summary "Marked as latest: there is no current latest release."
+            elif [[ "$current_tag" =~ -([0-9]+)$ ]]; then
+              current_code="${BASH_REMATCH[1]}"
+              if (( VERSION_CODE > current_code )); then
+                latest=true
+                summary "Marked as latest: versionCode ${VERSION_CODE} is newer than current latest \`${current_tag}\`."
+              else
+                summary "**Not marked as latest:** versionCode ${VERSION_CODE} is not newer than current latest \`${current_tag}\` (versionCode ${current_code}). Published without taking over latest."
+              fi
+            else
+              summary "**Not marked as latest:** could not read a versionCode from current latest tag \`${current_tag}\`."
+            fi
+          else
+            summary "Not marked as latest: make_latest=false."
+          fi
+
+          notes=$(mktemp)
+          cat > "$notes" <<EOF
+          Asgard AI for Android **${VERSION_NAME}** (versionCode ${VERSION_CODE}), the same release as on Google Play. Published here on $(date -u +%Y-%m-%d).
+
+          - File: \`${APK}\` — Google Play–signed universal APK (${ABIS}). Requires Android ${MIN_ANDROID} or later.
+          - Signing certificate SHA-256: \`${EXPECTED_CERT}\` (same as the Google Play version).
+          - APK SHA-256: \`${APK_SHA256}\` (also in \`${SHA_FILE}\`).
+          EOF
+
+          gh release create "$tag" "$APK" "$SHA_FILE" \
+            --target "$GITHUB_SHA" \
+            --title "Asgard AI Android ${VERSION_NAME} (${VERSION_CODE})" \
+            --notes-file "$notes" \
+            --latest="$latest"
+
+          summary "Published release \`${tag}\` (latest: ${latest})."
