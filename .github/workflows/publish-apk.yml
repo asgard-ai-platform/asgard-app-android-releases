@@ -37,6 +37,10 @@ jobs:
     env:
       PACKAGE_NAME: ${{ vars.ANDROID_PACKAGE_NAME }}
       EXPECTED_CERT_RAW: ${{ vars.EXPECTED_SIGNING_CERT_SHA256 }}
+      # Comma-separated SHA-256s of the V3.2 hybrid (post-quantum) signers Play adds for
+      # Android 17+ (minSdkVersion >= 37). Hybrid signers not in this list fail verification.
+      EXPECTED_HYBRID_CERTS_RAW: ${{ vars.EXPECTED_HYBRID_CERT_SHA256S }}
+      HYBRID_MIN_SDK: "37"
       VERSION_CODE: ${{ inputs.version_code }}
       APK: asgard-android.apk
       SHA_FILE: asgard-android.apk.sha256
@@ -59,6 +63,19 @@ jobs:
             exit 1
           fi
           echo "EXPECTED_CERT=$expected" >> "$GITHUB_ENV"
+
+          hybrid_list=""
+          IFS=',' read -ra hybrid_raw <<<"$EXPECTED_HYBRID_CERTS_RAW"
+          for h in "${hybrid_raw[@]}"; do
+            h=$(printf '%s' "$h" | tr -d ':[:space:]' | tr 'A-F' 'a-f')
+            [[ -n "$h" ]] || continue
+            if [[ ! "$h" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::Repository variable EXPECTED_HYBRID_CERT_SHA256S must be comma-separated 64-character hex SHA-256 values; bad entry '${h}'"
+              exit 1
+            fi
+            hybrid_list="${hybrid_list:+$hybrid_list }$h"
+          done
+          echo "EXPECTED_HYBRID_CERTS=$hybrid_list" >> "$GITHUB_ENV"
 
       - name: Authenticate to Google Cloud (Workload Identity Federation)
         id: auth
@@ -215,25 +232,88 @@ jobs:
           #         "Signer (minSdkVersion=33, ...) certificate SHA-256 digest: <hex>"   (v3.1 rotation)
           #   37.x: "V3.0 Signer: certificate SHA-256 digest: <hex>"
           #         "V3.1 Signer: (minSdkVersion=33, ...) certificate SHA-256 digest: <hex>"
+          #         "V3.2 Hybrid Classical Signer: (minSdkVersion=37, ...) certificate SHA-256 digest: <hex>"
+          #         "V3.2 Hybrid PQC Signer: (minSdkVersion=37, ...) certificate SHA-256 digest: <hex>"
           # Both also print "Source Stamp Signer[:] certificate SHA-256 digest: <hex>"
           # for the Play source stamp, which is not the app signing key and is excluded.
-          # Every remaining signer (all schemes / SDK ranges) must use the expected cert.
+          # Rules:
+          #   - every signer for minSdkVersion < HYBRID_MIN_SDK (V1/V2/V3.0/V3.1...), and any
+          #     non-hybrid signer, must equal EXPECTED_SIGNING_CERT_SHA256;
+          #   - "Hybrid" signers for minSdkVersion >= HYBRID_MIN_SDK must be listed in
+          #     EXPECTED_HYBRID_CERT_SHA256S.
           cert_lines=$(grep -E 'certificate SHA-256 digest: [0-9A-Fa-f]{64}$' <<<"$signer_out" | grep -v '^Source Stamp' || true)
           stamp_lines=$(grep -E '^Source Stamp.*certificate SHA-256 digest:' <<<"$signer_out" || true)
-          certs=$(sed -E 's/.*certificate SHA-256 digest: //' <<<"$cert_lines" | tr 'A-F' 'a-f' | sed '/^$/d' | sort -u)
           schemes=$(grep -E '^Verified using v[0-9.]+ scheme.*: true' <<<"$signer_out" | sed 's/^Verified using //; s/ scheme.*//' | paste -sd, - || true)
           echo "apksigner signer certificate lines:"
           indent() { while IFS= read -r line; do echo "  $line"; done <<<"$1"; }
           indent "${cert_lines:-(none)}"
           [[ -z "$stamp_lines" ]] || { echo "Ignored (source stamp, not the signing key):"; indent "$stamp_lines"; }
-          echo "Signer certificate SHA-256: $(paste -sd, - <<<"${certs:-none}"); verified schemes: ${schemes:-none}"
-          if [[ -n "$signer_out" && -z "$certs" ]]; then
+          echo "Verified schemes: ${schemes:-none}"
+
+          signer_rows=""
+          legacy_ok=0
+          unlisted_hybrids=""
+          while IFS= read -r line; do
+            [[ -n "$line" ]] || continue
+            label=${line%% certificate SHA-256 digest:*}
+            label=${label%:}
+            cert=${line##*digest: }
+            cert=$(tr 'A-F' 'a-f' <<<"$cert")
+            smin=""
+            if [[ "$line" =~ minSdkVersion=([0-9]+) ]]; then smin=${BASH_REMATCH[1]}; fi
+            if [[ "$label" == *Hybrid* && -n "$smin" ]] && (( smin >= HYBRID_MIN_SDK )); then
+              rule="allowlist (EXPECTED_HYBRID_CERT_SHA256S)"
+              if [[ " $EXPECTED_HYBRID_CERTS " == *" $cert "* ]]; then
+                status="OK"
+              else
+                status="NOT ALLOWED"
+                unlisted_hybrids="${unlisted_hybrids:+$unlisted_hybrids,}$cert"
+                if [[ -z "$EXPECTED_HYBRID_CERTS" ]]; then
+                  err "Hybrid signer '${label}' has certificate SHA-256 ${cert}, but repository variable EXPECTED_HYBRID_CERT_SHA256S is not set."
+                else
+                  err "Hybrid signer '${label}' certificate SHA-256 ${cert} is not in EXPECTED_HYBRID_CERT_SHA256S."
+                fi
+              fi
+            else
+              rule="EXPECTED_SIGNING_CERT_SHA256"
+              if [[ "$cert" == "$EXPECTED_CERT" ]]; then
+                status="OK"
+                if [[ -z "$smin" ]] || (( smin < HYBRID_MIN_SDK )); then legacy_ok=1; fi
+              else
+                status="MISMATCH"
+                err "Signer '${label}' certificate SHA-256 is ${cert}, expected ${EXPECTED_CERT}"
+              fi
+            fi
+            signer_rows+="| ${label} | \`${cert}\` | ${rule} | ${status} |"$'\n'
+          done <<<"$cert_lines"
+
+          if [[ -n "$signer_out" && -z "$cert_lines" ]]; then
             echo "Unrecognized apksigner output (certificate-related lines):"
             grep -i 'certificate' <<<"$signer_out" | sed 's/^/  /' || true
             err "No signer certificate found in apksigner output (format not recognized)"
-          elif [[ -n "$certs" && "$certs" != "$EXPECTED_CERT" ]]; then
-            err "Signing certificate SHA-256 is '$(paste -sd, - <<<"$certs")', expected only '${EXPECTED_CERT}'"
+          elif [[ -n "$cert_lines" ]] && (( ! legacy_ok )); then
+            err "No signer for Android below API ${HYBRID_MIN_SDK} uses the expected certificate ${EXPECTED_CERT}"
           fi
+          if [[ -n "$unlisted_hybrids" ]]; then
+            echo "::error::Hybrid signer certificates not allowed: ${unlisted_hybrids}. After confirming they are this app's Play signing keys (Play Console > Test and release > App integrity > App signing), add them to repository variable EXPECTED_HYBRID_CERT_SHA256S (comma-separated)."
+          fi
+
+          {
+            echo "## APK signers"
+            echo
+            echo "| Signer | Certificate SHA-256 | Must match | Result |"
+            echo "|---|---|---|---|"
+            if [[ -n "$signer_rows" ]]; then printf '%s' "$signer_rows"; else echo "| (none found) | | | |"; fi
+            if [[ -n "$stamp_lines" ]]; then
+              while IFS= read -r line; do
+                stamp_label=${line%% certificate SHA-256 digest:*}
+                echo "| ${stamp_label%:} | \`${line##*digest: }\` | (source stamp, ignored) | — |"
+              done <<<"$stamp_lines"
+            fi
+            echo
+            echo "Verified schemes: ${schemes:-none}"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
 
           if (( fail )); then
             echo "::error::APK verification failed; nothing will be published."
