@@ -1,0 +1,231 @@
+name: Watch Play production
+
+# Checks the Google Play production track and, when it has a newer live
+# versionCode than the current GitHub latest release, publishes it through
+# publish-apk.yml (same verification), then disables itself.
+#
+# This workflow is normally DISABLED. "Start watching Play production"
+# (watch-play-control.yml) enables it when a version is submitted to Play;
+# after a successful publish it disables itself again. While it is enabled and
+# Play has nothing newer, each run does nothing and it stays enabled.
+
+on:
+  schedule:
+    # Only runs while this workflow is enabled. Change the frequency here (UTC).
+    - cron: "17 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run: only report which version would be published"
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+# Serializes the watch runs themselves. The publish job inside publish-apk.yml
+# also takes the "publish-apk" group, shared with manual Publish APK runs.
+concurrency:
+  group: watch-play-production
+  cancel-in-progress: false
+
+env:
+  # This file's name, used to disable it after a successful publish.
+  WATCH_WORKFLOW: watch-play-production.yml
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      contents: read
+    outputs:
+      publish: ${{ steps.decide.outputs.publish }}
+      version_code: ${{ steps.decide.outputs.version_code }}
+    env:
+      PACKAGE_NAME: ${{ vars.ANDROID_PACKAGE_NAME }}
+    steps:
+      - name: Validate configuration
+        run: |
+          set -euo pipefail
+          if [[ -z "$PACKAGE_NAME" ]]; then
+            echo "::error::Repository variable ANDROID_PACKAGE_NAME is not set"
+            exit 1
+          fi
+
+      - name: Check out helper scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
+      - name: Authenticate to Google Cloud (Workload Identity Federation)
+        id: auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/androidpublisher
+          create_credentials_file: false
+
+      - name: Read Play production track (read-only, edit is deleted, never committed)
+        id: play
+        env:
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          GCP_SERVICE_ACCOUNT: ${{ vars.GCP_SERVICE_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          base="https://androidpublisher.googleapis.com/androidpublisher/v3/applications/${PACKAGE_NAME}/edits"
+          auth_header=$(mktemp)
+          body=$(mktemp)
+          edit_id=""
+          summary() { echo "$1" >> "$GITHUB_STEP_SUMMARY"; }
+
+          # Always delete the edit we opened. This workflow never calls edits.commit.
+          cleanup() {
+            if [[ -n "$edit_id" ]]; then
+              local status
+              status=$(curl -sS -X DELETE -H @"$auth_header" -o /dev/null -w '%{http_code}' "${base}/${edit_id}") || status="request failed"
+              if [[ "$status" == "204" || "$status" == "200" ]]; then
+                echo "Deleted edit ${edit_id} (not committed)."
+              else
+                echo "::warning::Could not delete Play edit ${edit_id} (${status}). It was not committed and expires on its own."
+              fi
+            fi
+            rm -f "$auth_header" "$body"
+          }
+          trap cleanup EXIT
+          printf 'Authorization: Bearer %s\n' "$ACCESS_TOKEN" > "$auth_header"
+
+          # api METHOD URL WHAT: call Play; on non-200 print a readable error and fail.
+          api() {
+            local status msg
+            status=$(curl -sS -X "$1" -H @"$auth_header" -o "$body" -w '%{http_code}' "$2") || {
+              echo "::error::Request failed: $1 $2"
+              return 1
+            }
+            [[ "$status" == "200" ]] && return 0
+            msg=$(jq -r '.error.message // empty' "$body" 2>/dev/null || true)
+            echo "HTTP ${status} from $1 $2"
+            head -c 2000 "$body" || true
+            echo
+            if [[ "$status" == "403" ]]; then
+              echo "::error::Play permission denied (403) for $3 on ${PACKAGE_NAME}. Play said: ${msg:-<no message>}"
+              {
+                echo "## Play permission denied"
+                echo
+                echo "The service account \`${GCP_SERVICE_ACCOUNT}\` is not allowed to call **$3** for \`${PACKAGE_NAME}\` (HTTP 403)."
+                echo
+                echo "Play's error message: \`${msg:-<no message>}\`"
+                echo
+                echo "Grant this service account a Play Console permission that allows reading release tracks through the edits API (Play Console → Users and permissions), then re-run. Nothing was published."
+              } >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::error::HTTP ${status} from Play for $3: ${msg:-see log}"
+              summary "Play API error for **$3**: HTTP ${status}. ${msg}"
+            fi
+            return 1
+          }
+
+          api POST "$base" "edits.insert"
+          edit_id=$(jq -r '.id // empty' "$body")
+          if [[ -z "$edit_id" ]]; then
+            echo "::error::edits.insert returned no edit id"
+            exit 1
+          fi
+
+          api GET "${base}/${edit_id}/tracks/production" "edits.tracks.get (production)"
+          track_json="${RUNNER_TEMP}/production-track.json"
+          cp "$body" "$track_json"
+
+          {
+            echo "### Play production track"
+            echo
+            echo "| Status | versionCodes | Rollout |"
+            echo "|---|---|---|"
+            jq -r '(.releases // [])[] | "| \(.status) | \((.versionCodes // []) | join(", ")) | \(.userFraction // "-") |"' "$track_json"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          play_code=$(bash .github/scripts/play-watch.sh max-live-version-code "$track_json")
+          echo "version_code=${play_code}" >> "$GITHUB_OUTPUT"
+
+      - name: Compare with GitHub latest release
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PLAY_CODE: ${{ steps.play.outputs.version_code }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          set -euo pipefail
+          summary() { echo "$1" >> "$GITHUB_STEP_SUMMARY"; }
+          latest_tag=""
+          if ! latest_tag=$(gh release view --json tagName --jq .tagName 2>"${RUNNER_TEMP}/gh.err"); then
+            if grep -qi 'release not found' "${RUNNER_TEMP}/gh.err"; then
+              latest_tag=""
+            else
+              cat "${RUNNER_TEMP}/gh.err"
+              echo "::error::Could not read the GitHub latest release"
+              exit 1
+            fi
+          fi
+          if ! latest_code=$(bash .github/scripts/play-watch.sh latest-version-code "$latest_tag"); then
+            echo "::error::Cannot read a versionCode from the latest release tag '${latest_tag}' (expected v{versionName}-{versionCode})"
+            exit 1
+          fi
+          decision=$(bash .github/scripts/play-watch.sh decide "$PLAY_CODE" "$latest_code")
+
+          summary "- Play production (inProgress/completed) max versionCode: \`${PLAY_CODE:-none}\`"
+          summary "- GitHub latest release: \`${latest_tag:-none}\` (versionCode ${latest_code})"
+          if [[ "$decision" == "publish" ]]; then
+            if [[ "$DRY_RUN" == "true" ]]; then
+              summary "- **Dry run:** would publish versionCode ${PLAY_CODE}. Nothing was triggered."
+              echo "publish=false" >> "$GITHUB_OUTPUT"
+            else
+              summary "- **Publishing versionCode ${PLAY_CODE}** via Publish APK. This workflow disables itself after a successful publish."
+              echo "publish=true" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            if [[ -z "$PLAY_CODE" ]]; then
+              summary "- Nothing to do: Play production has no inProgress/completed release. Still watching."
+            else
+              summary "- Nothing to do: versionCode ${PLAY_CODE} is not newer than the GitHub latest (${latest_code}). Still watching."
+            fi
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "version_code=${PLAY_CODE}" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: check
+    if: needs.check.outputs.publish == 'true'
+    permissions:
+      id-token: write
+      contents: write
+    uses: ./.github/workflows/publish-apk.yml
+    with:
+      version_code: ${{ needs.check.outputs.version_code }}
+      dry_run: false
+      make_latest: true
+
+  stop-watching:
+    needs: [check, publish]
+    # Only after a successful publish. A failed publish keeps the watch enabled,
+    # so the next run tries again and GitHub's failure email tells someone.
+    if: needs.publish.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Disable this workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION_CODE: ${{ needs.check.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          gh api -X PUT "repos/${GH_REPO}/actions/workflows/${WATCH_WORKFLOW}/disable"
+          echo "Published versionCode ${VERSION_CODE}; disabled \`${WATCH_WORKFLOW}\`. Run **Start watching Play production** for the next version." >> "$GITHUB_STEP_SUMMARY"

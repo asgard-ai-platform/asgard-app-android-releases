@@ -1,0 +1,64 @@
+name: Start watching Play production
+
+# Enables (or, with stop=true, disables) the "Watch Play production" workflow.
+# Run this after submitting a new version to Google Play production; the watch
+# publishes it once it is live and then disables itself. Use stop=true when the
+# review was rejected or the version will not ship.
+
+on:
+  workflow_dispatch:
+    inputs:
+      stop:
+        description: "Stop watching (disable the watch) instead of starting it"
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+env:
+  WATCH_WORKFLOW: watch-play-production.yml
+
+jobs:
+  control:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Enable or disable the watch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          STOP: ${{ inputs.stop }}
+        run: |
+          set -euo pipefail
+          summary() { echo "$1" >> "$GITHUB_STEP_SUMMARY"; }
+          if [[ "$STOP" == "true" ]]; then
+            gh api -X PUT "repos/${GH_REPO}/actions/workflows/${WATCH_WORKFLOW}/disable"
+            summary "Stopped watching: disabled \`${WATCH_WORKFLOW}\`."
+          else
+            gh api -X PUT "repos/${GH_REPO}/actions/workflows/${WATCH_WORKFLOW}/enable"
+            summary "Started watching: enabled \`${WATCH_WORKFLOW}\`. It checks Play on its schedule and disables itself after publishing."
+          fi
+          state=$(gh api "repos/${GH_REPO}/actions/workflows/${WATCH_WORKFLOW}" --jq .state)
+          summary "- Watch workflow state: \`${state}\`"
+
+          latest_tag=""
+          if ! latest_tag=$(gh release view --json tagName --jq .tagName 2>"${RUNNER_TEMP}/gh.err"); then
+            if grep -qi 'release not found' "${RUNNER_TEMP}/gh.err"; then
+              latest_tag=""
+            else
+              cat "${RUNNER_TEMP}/gh.err"
+              echo "::error::Could not read the GitHub latest release"
+              exit 1
+            fi
+          fi
+          if [[ -z "$latest_tag" ]]; then
+            summary "- GitHub latest release: none. Any live Play production version will be published."
+          elif [[ "$latest_tag" =~ -([0-9]+)$ ]]; then
+            summary "- GitHub latest release: \`${latest_tag}\` (versionCode **${BASH_REMATCH[1]}**). Only a larger versionCode on Play production will be published."
+          else
+            summary "- GitHub latest release: \`${latest_tag}\` (no versionCode in tag; the watch will fail until this is fixed)."
+          fi
