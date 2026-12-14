@@ -163,7 +163,30 @@ jobs:
           fail=0
           err() { echo "::error::$1"; fail=1; }
 
-          badging=$("$aapt2" dump badging "$APK")
+          # Manifest checks run first and never abort early, so the com.pairip
+          # result is always reported even if a later check fails.
+          if ! manifest=$("$aapt2" dump xmltree --file AndroidManifest.xml "$APK" 2>&1); then
+            echo "$manifest"
+            err "aapt2 could not read AndroidManifest.xml"
+            manifest=""
+          fi
+          if grep -q 'com\.pairip' <<<"$manifest"; then
+            grep -o 'com\.pairip[A-Za-z0-9_.$]*' <<<"$manifest" | sort -u | sed 's/^/  found: /'
+            err "AndroidManifest.xml references com.pairip (Google Play automatic protection / license check). This APK will refuse to run when installed outside Google Play, so it must not be published here. Turn off automatic protection for this app in Play Console (App integrity), release a new versionCode, then publish that one."
+          elif [[ -n "$manifest" ]]; then
+            echo "com.pairip check: not present"
+          fi
+          if grep -q 'isSplitRequired' <<<"$manifest"; then
+            err "AndroidManifest.xml declares isSplitRequired; the APK cannot be installed on its own"
+          fi
+          if grep -q 'requiredSplitTypes' <<<"$manifest"; then
+            err "AndroidManifest.xml declares requiredSplitTypes; the APK cannot be installed on its own"
+          fi
+
+          if ! badging=$("$aapt2" dump badging "$APK" 2>&1); then
+            echo "$badging"
+            err "aapt2 dump badging failed"
+          fi
           pkg_line=$(grep -m1 '^package:' <<<"$badging" || true)
           pkg=$(sed -n "s/.* name='\([^']*\)'.*/\1/p" <<<"$pkg_line")
           vcode=$(sed -n "s/.* versionCode='\([^']*\)'.*/\1/p" <<<"$pkg_line")
@@ -182,30 +205,34 @@ jobs:
             [[ " $abis " == *" $abi "* ]] || err "native-code is missing ${abi} (has: ${abis:-none}); this is not a universal APK"
           done
 
-          manifest=$("$aapt2" dump xmltree --file AndroidManifest.xml "$APK")
-          if grep -q 'isSplitRequired' <<<"$manifest"; then
-            err "AndroidManifest.xml declares isSplitRequired; the APK cannot be installed on its own"
-          fi
-          if grep -q 'requiredSplitTypes' <<<"$manifest"; then
-            err "AndroidManifest.xml declares requiredSplitTypes; the APK cannot be installed on its own"
-          fi
-          if grep -q 'com\.pairip' <<<"$manifest"; then
-            grep -o 'com\.pairip[A-Za-z0-9_.$]*' <<<"$manifest" | sort -u | sed 's/^/  found: /'
-            err "AndroidManifest.xml references com.pairip (Google Play automatic protection / license check). This APK will refuse to run when installed outside Google Play, so it must not be published here. Turn off automatic protection for this app in Play Console (App integrity), release a new versionCode, then publish that one."
-          fi
-
           if ! signer_out=$("$apksigner" verify --print-certs --verbose "$APK" 2>&1); then
             echo "$signer_out"
             err "apksigner verify failed"
             signer_out=""
           fi
-          certs=$(sed -n 's/^Signer #[0-9]* certificate SHA-256 digest: //p' <<<"$signer_out" | tr 'A-F' 'a-f' | sort -u)
+          # Signer certificate lines differ between build-tools versions:
+          #   36.x: "Signer #1 certificate SHA-256 digest: <hex>"
+          #         "Signer (minSdkVersion=33, ...) certificate SHA-256 digest: <hex>"   (v3.1 rotation)
+          #   37.x: "V3.0 Signer: certificate SHA-256 digest: <hex>"
+          #         "V3.1 Signer: (minSdkVersion=33, ...) certificate SHA-256 digest: <hex>"
+          # Both also print "Source Stamp Signer[:] certificate SHA-256 digest: <hex>"
+          # for the Play source stamp, which is not the app signing key and is excluded.
+          # Every remaining signer (all schemes / SDK ranges) must use the expected cert.
+          cert_lines=$(grep -E 'certificate SHA-256 digest: [0-9A-Fa-f]{64}$' <<<"$signer_out" | grep -v '^Source Stamp' || true)
+          stamp_lines=$(grep -E '^Source Stamp.*certificate SHA-256 digest:' <<<"$signer_out" || true)
+          certs=$(sed -E 's/.*certificate SHA-256 digest: //' <<<"$cert_lines" | tr 'A-F' 'a-f' | sed '/^$/d' | sort -u)
           schemes=$(grep -E '^Verified using v[0-9.]+ scheme.*: true' <<<"$signer_out" | sed 's/^Verified using //; s/ scheme.*//' | paste -sd, - || true)
-          echo "Signer certificate SHA-256: ${certs:-none}; verified schemes: ${schemes:-none}"
-          if [[ -z "$certs" ]]; then
-            err "No signer certificate found"
-          elif [[ "$certs" != "$EXPECTED_CERT" ]]; then
-            err "Signing certificate SHA-256 is '$(paste -sd, - <<<"$certs")', expected '${EXPECTED_CERT}'"
+          echo "apksigner signer certificate lines:"
+          indent() { while IFS= read -r line; do echo "  $line"; done <<<"$1"; }
+          indent "${cert_lines:-(none)}"
+          [[ -z "$stamp_lines" ]] || { echo "Ignored (source stamp, not the signing key):"; indent "$stamp_lines"; }
+          echo "Signer certificate SHA-256: $(paste -sd, - <<<"${certs:-none}"); verified schemes: ${schemes:-none}"
+          if [[ -n "$signer_out" && -z "$certs" ]]; then
+            echo "Unrecognized apksigner output (certificate-related lines):"
+            grep -i 'certificate' <<<"$signer_out" | sed 's/^/  /' || true
+            err "No signer certificate found in apksigner output (format not recognized)"
+          elif [[ -n "$certs" && "$certs" != "$EXPECTED_CERT" ]]; then
+            err "Signing certificate SHA-256 is '$(paste -sd, - <<<"$certs")', expected only '${EXPECTED_CERT}'"
           fi
 
           if (( fail )); then
